@@ -1,5 +1,5 @@
 import type { Project, ProjectDeleteMode } from '@/entities/project/model/types';
-import { plannerError, requirePlannerUser } from '@/shared/lib/planner/planner-http';
+import { plannerError, readJsonObject, requirePlannerUser } from '@/shared/lib/planner/planner-http';
 import {
   deleteProject,
   getProject,
@@ -39,10 +39,12 @@ export async function PATCH(
   }
 
   const { id } = await context.params;
-  const body = (await request.json()) as Partial<Project>;
 
   try {
-    const project = await updateProject(userId, id, body);
+    const body = await readJsonObject(request);
+    const project = await updateProject(userId, id, body as Partial<Project>, {
+      folderIdIncluded: Object.prototype.hasOwnProperty.call(body, 'folderId'),
+    });
     return NextResponse.json({ project });
   } catch (error) {
     return plannerError(error, 'Failed to update project');

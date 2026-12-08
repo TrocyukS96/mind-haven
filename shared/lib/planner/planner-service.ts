@@ -8,6 +8,7 @@ import {
   calculateCompletionProgress,
   tasksForGoalProgress,
 } from '@/shared/lib/planner/calculate-progress';
+import { listProjectFolders } from '@/shared/lib/planner/project-folder-service';
 import { listProjects, listUserProjectNotes, refreshProjectProgress } from '@/shared/lib/planner/project-service';
 import {
   listTaskColumns,
@@ -242,11 +243,12 @@ function buildTaskData(
 export async function getPlanner(userId: string): Promise<PlannerData> {
   await ensureTaskColumnsForUser(userId);
 
-  const [goalRows, taskRows, layout, projects, taskColumns, projectNotes] = await Promise.all([
+  const [goalRows, taskRows, layout, projects, projectFolders, taskColumns, projectNotes] = await Promise.all([
     prisma.goal.findMany({ where: { userId }, orderBy: { createdAt: 'asc' } }),
     prisma.task.findMany({ where: { userId }, orderBy: { createdAt: 'asc' } }),
     prisma.plannerLayout.findUnique({ where: { userId } }),
     listProjects(userId),
+    listProjectFolders(userId),
     listTaskColumns(userId),
     listUserProjectNotes(userId),
   ]);
@@ -279,6 +281,7 @@ export async function getPlanner(userId: string): Promise<PlannerData> {
     goals: goalRows.map((row) => mapGoal(row, tasksByGoal.get(row.id) ?? [])),
     tasks,
     projects,
+    projectFolders,
     projectNotes,
     taskColumns,
     goalsKanbanColumnOrder: normalizeColumnOrder(layout?.goalsKanbanColumnOrder),

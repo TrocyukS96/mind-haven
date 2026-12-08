@@ -1,7 +1,11 @@
 import { buildActivityInput } from '@/entities/activity/lib/build-activity-input';
-import type { Project, ProjectNote } from '@/entities/project/model/types';
+import type { Project, ProjectCreateInput, ProjectFolder, ProjectNote } from '@/entities/project/model/types';
 import type { TaskColumn, TaskColumnKind, TaskColumnPatch } from '@/entities/task-column/model/types';
-import type { Task, TaskPriority } from '@/entities/task/model/types';
+import {
+  createProjectFolderRequest,
+  deleteProjectFolderRequest,
+  updateProjectFolderRequest,
+} from '@/entities/project/api/project-folder-client';
 import {
   createProjectNoteRequest,
   createProjectRequest,
@@ -16,29 +20,28 @@ import {
 } from '@/entities/task-column/api/task-column-client';
 import { isPlannerApiEnabled } from '@/entities/planner/lib/resolve-planner-api';
 import { calculateCompletionProgress, tasksForProject } from '@/shared/lib/planner/calculate-progress';
+import { normalizeFolderId, normalizeStoredProject, sameFolder } from '@/shared/lib/planner/project-folder-rules';
+import { afterProjectWrites, claimProjectFields, enqueueProjectWrite, projectFieldOwned } from './project-write-guard';
 import { StateCreator } from 'zustand';
 import type { AppStore } from '../store-config';
 
 export interface ProjectsSlice {
   projects: Project[];
+  projectFolders: ProjectFolder[];
+  projectFolderOwnerId: string | null;
   projectNotes: Record<string, ProjectNote[]>;
   taskColumns: TaskColumn[];
 
-  addProject: (input: {
-    title: string;
-    description?: string;
-    priority?: TaskPriority;
-    goalId?: string;
-    startDate?: string;
-    plannedEnd?: string;
-    color?: string;
-    icon?: string;
-    nextAction?: string;
-  }) => string;
-  updateProject: (id: string, updates: Partial<Project>) => void;
+  addProject: (input: ProjectCreateInput) => Promise<string>;
+  updateProject: (id: string, updates: Partial<Project>) => Promise<void>;
   deleteProject: (id: string, mode?: 'detach' | 'unlink') => void;
-  archiveProject: (id: string) => void;
+  archiveProject: (id: string) => Promise<void>;
   refreshProjectProgress: (projectId: string) => void;
+  addProjectFolder: (title: string) => Promise<ProjectFolder>;
+  updateProjectFolder: (id: string, title: string) => Promise<ProjectFolder>;
+  deleteProjectFolder: (id: string) => Promise<void>;
+  moveProjectToFolder: (projectId: string, folderId: string | null) => Promise<void>;
+  replaceProjectFolders: (folders: ProjectFolder[]) => void;
 
   addProjectNote: (projectId: string, content: string) => void;
   removeProjectNote: (projectId: string, noteId: string) => void;
@@ -61,8 +64,9 @@ export interface ProjectsSlice {
   restoreTaskColumn: (id: string) => Promise<void>;
 
   selectedProject: Project | null;
+  projectFormFolderId: string | null;
   isProjectFormOpen: boolean;
-  openProjectForm: (project?: Project) => void;
+  openProjectForm: (project?: Project, folderId?: string | null) => void;
   closeProjectForm: () => void;
 }
 
@@ -78,18 +82,26 @@ function refreshLocalProjectProgress(
   }));
 }
 
-function persistProject(get: () => AppStore, project: Project) {
-  if (!isPlannerApiEnabled()) return;
-  void createProjectRequest(project).catch(() => {
-    /* outbox later */
-  });
+function patchOwnedFields(project: Project, source: Project, fields: readonly string[], token: number): Project {
+  let changed = false;
+  const next: Project = { ...project };
+  for (const field of fields) {
+    if (!projectFieldOwned(project.id, field, token)) continue;
+    changed = true;
+    (next as unknown as Record<string, unknown>)[field] = (source as unknown as Record<string, unknown>)[field];
+  }
+  return changed ? normalizeStoredProject(next) : project;
 }
 
-function persistProjectUpdate(get: () => AppStore, id: string) {
-  if (!isPlannerApiEnabled()) return;
-  const project = get().projects.find((p) => p.id === id);
-  if (!project) return;
-  void updateProjectRequest(id, project).catch(() => undefined);
+function applyProjectPatch(project: Project, updates: Partial<Project>): Project {
+  const folderId =
+    'folderId' in updates && updates.folderId !== undefined ? normalizeFolderId(updates.folderId) : project.folderId;
+  return normalizeStoredProject({
+    ...project,
+    ...updates,
+    folderId,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 function persistProjectDelete(id: string, mode: 'detach' | 'unlink') {
@@ -99,12 +111,15 @@ function persistProjectDelete(id: string, mode: 'detach' | 'unlink') {
 
 export const createProjectsSlice: StateCreator<AppStore, [], [], ProjectsSlice> = (set, get) => ({
   projects: [],
+  projectFolders: [],
+  projectFolderOwnerId: null,
   projectNotes: {},
   taskColumns: [],
   selectedProject: null,
+  projectFormFolderId: null,
   isProjectFormOpen: false,
 
-  addProject: (input) => {
+  addProject: async (input) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
     const now = new Date().toISOString();
     const project: Project = {
@@ -118,67 +133,110 @@ export const createProjectsSlice: StateCreator<AppStore, [], [], ProjectsSlice> 
       color: input.color,
       icon: input.icon,
       goalId: input.goalId,
+      folderId: normalizeFolderId(input.folderId),
       nextAction: input.nextAction?.trim() ?? '',
       progress: 0,
       createdAt: now,
       updatedAt: now,
     };
 
-    set((state) => ({ projects: [project, ...state.projects] }));
+    const remember = (saved: Project) => {
+      set((state) => ({
+        projects: [saved, ...state.projects.filter((item) => item.id !== saved.id)],
+      }));
+      void get().recordActivity(
+        buildActivityInput({
+          type: 'PROJECT_CREATED',
+          entityId: saved.id,
+          title: saved.title,
+          metadata: { goalId: saved.goalId },
+          idempotencyKey: `project:${saved.id}:created`,
+        })
+      );
+    };
 
-    void get().recordActivity(
-      buildActivityInput({
-        type: 'PROJECT_CREATED',
-        entityId: project.id,
-        title: project.title,
-        metadata: { goalId: project.goalId },
-        idempotencyKey: `project:${project.id}:created`,
-      })
-    );
-    persistProject(get, project);
-    return id;
+    if (!isPlannerApiEnabled()) {
+      remember(project);
+      return id;
+    }
+
+    const saved = normalizeStoredProject(await createProjectRequest(project));
+    remember(saved);
+    return saved.id;
   },
 
-  updateProject: (id, updates) => {
+  updateProject: async (id, updates) => {
     const previous = get().projects.find((p) => p.id === id);
+    if (!previous) return;
+    const fields = Object.keys(updates);
+    const token = claimProjectFields(id, fields);
+    const next = applyProjectPatch(previous, updates);
     set((state) => ({
-      projects: state.projects.map((p) =>
-        p.id === id ? { ...p, ...updates, updatedAt: new Date().toISOString() } : p
-      ),
+      projects: state.projects.map((p) => (p.id === id ? next : p)),
     }));
 
-    if (updates.status === 'completed' && previous?.status !== 'completed') {
-      void get().recordActivity(
-        buildActivityInput({
-          type: 'PROJECT_COMPLETED',
-          entityId: id,
-          title: previous?.title ?? updates.title ?? '',
-          idempotencyKey: `project:${id}:completed`,
-        })
-      );
+    const record = () => {
+      if (updates.status === 'completed' && previous.status !== 'completed') {
+        void get().recordActivity(
+          buildActivityInput({
+            type: 'PROJECT_COMPLETED',
+            entityId: id,
+            title: previous.title ?? updates.title ?? '',
+            idempotencyKey: `project:${id}:completed`,
+          })
+        );
+        return;
+      }
+
+      if (updates.status === 'archived' && previous.status !== 'archived') {
+        void get().recordActivity(
+          buildActivityInput({
+            type: 'PROJECT_ARCHIVED',
+            entityId: id,
+            title: previous.title,
+            idempotencyKey: `project:${id}:archived`,
+          })
+        );
+        return;
+      }
+
+      if (Object.keys(updates).length > 0) {
+        void get().recordActivity(
+          buildActivityInput({
+            type: 'PROJECT_UPDATED',
+            entityId: id,
+            title: previous.title,
+            idempotencyKey: `project:${id}:updated:${Date.now()}`,
+          })
+        );
+      }
+    };
+
+    if (!isPlannerApiEnabled()) {
+      record();
+      return;
     }
 
-    if (updates.status === 'archived' && previous?.status !== 'archived') {
-      void get().recordActivity(
-        buildActivityInput({
-          type: 'PROJECT_ARCHIVED',
-          entityId: id,
-          title: previous?.title ?? '',
-          idempotencyKey: `project:${id}:archived`,
-        })
-      );
-    } else if (previous && Object.keys(updates).length > 0) {
-      void get().recordActivity(
-        buildActivityInput({
-          type: 'PROJECT_UPDATED',
-          entityId: id,
-          title: previous.title,
-          idempotencyKey: `project:${id}:updated:${Date.now()}`,
-        })
-      );
-    }
-
-    persistProjectUpdate(get, id);
+    await enqueueProjectWrite(id, async () => {
+      try {
+        const saved = normalizeStoredProject(await updateProjectRequest(id, updates));
+        let applied = false;
+        set((state) => ({
+          projects: state.projects.map((p) => {
+            if (p.id !== id) return p;
+            const patched = patchOwnedFields(p, saved, fields, token);
+            if (patched !== p) applied = true;
+            return patched;
+          }),
+        }));
+        if (applied) record();
+      } catch (error) {
+        set((state) => ({
+          projects: state.projects.map((p) => (p.id === id ? patchOwnedFields(p, previous, fields, token) : p)),
+        }));
+        throw error;
+      }
+    });
   },
 
   deleteProject: (id, mode = 'detach') => {
@@ -192,9 +250,136 @@ export const createProjectsSlice: StateCreator<AppStore, [], [], ProjectsSlice> 
     persistProjectDelete(id, mode);
   },
 
-  archiveProject: (id) => {
-    get().updateProject(id, { status: 'archived' });
+  archiveProject: (id) => get().updateProject(id, { status: 'archived' }),
+
+  addProjectFolder: async (title) => {
+    if (!isPlannerApiEnabled()) {
+      const trimmed = title.trim();
+      if (!trimmed) throw new Error('FOLDER_TITLE_REQUIRED');
+      if (trimmed.length > 100) throw new Error('FOLDER_TITLE_TOO_LONG');
+      const duplicate = get().projectFolders.some((folder) => folder.title.trim().toLowerCase() === trimmed.toLowerCase());
+      if (duplicate) throw new Error('FOLDER_TITLE_TAKEN');
+      const now = new Date().toISOString();
+      const folder: ProjectFolder = {
+        id: `${Date.now()}-folder-${Math.random().toString(36).slice(2, 9)}`,
+        title: trimmed,
+        createdAt: now,
+        updatedAt: now,
+      };
+      set((state) => ({ projectFolders: [...state.projectFolders, folder] }));
+      return folder;
+    }
+
+    const folder = await createProjectFolderRequest(title);
+    set((state) => ({
+      projectFolders: state.projectFolders.some((item) => item.id === folder.id)
+        ? state.projectFolders.map((item) => (item.id === folder.id ? folder : item))
+        : [...state.projectFolders, folder],
+    }));
+    return folder;
   },
+
+  updateProjectFolder: async (id, title) => {
+    const previous = get().projectFolders.find((folder) => folder.id === id);
+    if (!previous) throw new Error('FOLDER_NOT_FOUND');
+
+    if (!isPlannerApiEnabled()) {
+      const trimmed = title.trim();
+      if (!trimmed) throw new Error('FOLDER_TITLE_REQUIRED');
+      if (trimmed.length > 100) throw new Error('FOLDER_TITLE_TOO_LONG');
+      const duplicate = get().projectFolders.some(
+        (folder) => folder.id !== id && folder.title.trim().toLowerCase() === trimmed.toLowerCase()
+      );
+      if (duplicate) throw new Error('FOLDER_TITLE_TAKEN');
+      const next = { ...previous, title: trimmed, updatedAt: new Date().toISOString() };
+      set((state) => ({
+        projectFolders: state.projectFolders.map((folder) => (folder.id === id ? next : folder)),
+      }));
+      return next;
+    }
+
+    const saved = await updateProjectFolderRequest(id, title);
+    set((state) => ({
+      projectFolders: state.projectFolders.map((folder) => (folder.id === id ? saved : folder)),
+    }));
+    return saved;
+  },
+
+  deleteProjectFolder: async (id) => {
+    const previousFolder = get().projectFolders.find((folder) => folder.id === id);
+    if (!previousFolder) throw new Error('FOLDER_NOT_FOUND');
+
+    const membershipBefore = new Map(
+      get()
+        .projects.filter((project) => project.folderId === id)
+        .map((project) => [project.id, project.folderId])
+    );
+    const localIds = [...membershipBefore.keys()];
+    const detachTokens = new Map<string, number>();
+    const rollbackTo = new Map<string, string | null>();
+
+    const nullFolderMembership = (projectIds: Iterable<string>) => {
+      const ids = new Set(projectIds);
+      set((state) => ({
+        projectFolders: state.projectFolders.filter((folder) => folder.id !== id),
+        projects: state.projects.map((project) => {
+          const token = detachTokens.get(project.id);
+          if (token !== undefined) {
+            if (!projectFieldOwned(project.id, 'folderId', token)) return project;
+            return normalizeStoredProject({ ...project, folderId: null });
+          }
+          if (project.folderId === id || (ids.has(project.id) && project.folderId === null)) {
+            return normalizeStoredProject({ ...project, folderId: null });
+          }
+          return project;
+        }),
+      }));
+    };
+
+    nullFolderMembership(localIds);
+
+    if (!isPlannerApiEnabled()) return;
+
+    try {
+      await afterProjectWrites(localIds, async () => {
+        for (const project of get().projects) {
+          const previousFolderId = membershipBefore.get(project.id);
+          const movedElsewhere =
+            previousFolderId !== undefined && project.folderId !== null && project.folderId !== id;
+          if (movedElsewhere) continue;
+          if (project.folderId !== id && previousFolderId === undefined) continue;
+          detachTokens.set(project.id, claimProjectFields(project.id, ['folderId']));
+          rollbackTo.set(project.id, previousFolderId !== undefined ? previousFolderId : project.folderId);
+        }
+        nullFolderMembership(detachTokens.keys());
+        const result = await deleteProjectFolderRequest(id);
+        nullFolderMembership(result.detachedProjectIds);
+      });
+    } catch (error) {
+      set((state) => ({
+        projectFolders: state.projectFolders.some((folder) => folder.id === id)
+          ? state.projectFolders
+          : [...state.projectFolders, previousFolder],
+        projects: state.projects.map((project) => {
+          const token = detachTokens.get(project.id);
+          if (token === undefined || !projectFieldOwned(project.id, 'folderId', token)) return project;
+          const folderId = rollbackTo.get(project.id);
+          return folderId === undefined ? project : normalizeStoredProject({ ...project, folderId });
+        }),
+      }));
+      throw error;
+    }
+  },
+
+  moveProjectToFolder: async (projectId, folderId) => {
+    const project = get().projects.find((item) => item.id === projectId);
+    if (!project) return;
+    const nextFolderId = normalizeFolderId(folderId);
+    if (sameFolder(project.folderId, nextFolderId)) return;
+    await get().updateProject(projectId, { folderId: nextFolderId });
+  },
+
+  replaceProjectFolders: (folders) => set({ projectFolders: folders }),
 
   refreshProjectProgress: (projectId) => {
     refreshLocalProjectProgress(set, get, projectId);
@@ -469,8 +654,13 @@ export const createProjectsSlice: StateCreator<AppStore, [], [], ProjectsSlice> 
     await get().updateTaskColumn(id, { archivedAt: null });
   },
 
-  openProjectForm: (project) =>
-    set({ selectedProject: project ?? null, isProjectFormOpen: true }),
+  openProjectForm: (project, folderId = null) =>
+    set({
+      selectedProject: project ?? null,
+      projectFormFolderId: project ? (project.folderId ?? null) : (folderId ?? null),
+      isProjectFormOpen: true,
+    }),
 
-  closeProjectForm: () => set({ selectedProject: null, isProjectFormOpen: false }),
+  closeProjectForm: () =>
+    set({ selectedProject: null, projectFormFolderId: null, isProjectFormOpen: false }),
 });

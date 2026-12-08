@@ -3,6 +3,8 @@ import type { Project, ProjectNote, ProjectStatus, ProjectDeleteMode } from '@/e
 import type { TaskPriority } from '@/entities/task/model/types';
 import { prisma } from '@/shared/lib/db';
 import { calculateCompletionProgress, tasksForProject } from '@/shared/lib/planner/calculate-progress';
+import { isPrismaErrorCode, PlannerHttpError } from '@/shared/lib/planner/planner-error';
+import { normalizeFolderId, readCreateFolderId, readFolderPatch } from '@/shared/lib/planner/project-folder-rules';
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const PRIORITIES = new Set<TaskPriority>(['low', 'medium', 'high', 'urgent']);
@@ -28,6 +30,7 @@ function mapProject(row: {
   color: string | null;
   icon: string | null;
   goalId: string | null;
+  folderId: string | null;
   nextAction: string;
   progress: number;
   createdAt: Date;
@@ -44,6 +47,7 @@ function mapProject(row: {
     color: row.color ?? undefined,
     icon: row.icon ?? undefined,
     goalId: row.goalId ?? undefined,
+    folderId: normalizeFolderId(row.folderId),
     nextAction: row.nextAction,
     progress: row.progress,
     createdAt: row.createdAt.toISOString(),
@@ -94,35 +98,59 @@ export async function getProject(userId: string, projectId: string): Promise<Pro
   return row ? mapProject(row) : null;
 }
 
+async function ownedFolderId(userId: string, folderId: string): Promise<string> {
+  const folder = await prisma.projectFolder.findFirst({
+    where: { id: folderId, userId },
+    select: { id: true },
+  });
+  if (!folder) throw new PlannerHttpError('FOLDER_NOT_FOUND', 404);
+  return folder.id;
+}
+
 export async function createProject(userId: string, input: Project): Promise<Project> {
   const title = input.title?.trim().slice(0, 500);
   if (!title) throw new Error('Project title is required');
 
-  const id = SAFE_ID.test(input.id) ? input.id : randomUUID();
+  const folderPatch = readCreateFolderId(input.folderId);
+  if (folderPatch.type !== 'set') throw new PlannerHttpError('INVALID_FOLDER', 400);
+  const folderId = folderPatch.folderId ? await ownedFolderId(userId, folderPatch.folderId) : null;
+
+  const id = typeof input.id === 'string' && SAFE_ID.test(input.id) ? input.id : randomUUID();
   const goalId = await ownedGoalId(userId, input.goalId);
 
-  const row = await prisma.project.create({
-    data: {
-      id,
-      userId,
-      title,
-      description: input.description?.trim().slice(0, 5000) ?? '',
-      status: STATUSES.has(input.status) ? input.status : 'active',
-      priority: PRIORITIES.has(input.priority) ? input.priority : 'medium',
-      startDate: input.startDate ? new Date(input.startDate) : null,
-      plannedEnd: input.plannedEnd ? new Date(input.plannedEnd) : null,
-      color: input.color?.slice(0, 32) ?? null,
-      icon: input.icon?.slice(0, 64) ?? null,
-      goalId,
-      nextAction: input.nextAction?.trim().slice(0, 500) ?? '',
-      progress: 0,
-    },
-  });
+  try {
+    const row = await prisma.project.create({
+      data: {
+        id,
+        userId,
+        title,
+        description: input.description?.trim().slice(0, 5000) ?? '',
+        status: STATUSES.has(input.status) ? input.status : 'active',
+        priority: PRIORITIES.has(input.priority) ? input.priority : 'medium',
+        startDate: input.startDate ? new Date(input.startDate) : null,
+        plannedEnd: input.plannedEnd ? new Date(input.plannedEnd) : null,
+        color: input.color?.slice(0, 32) ?? null,
+        icon: input.icon?.slice(0, 64) ?? null,
+        goalId,
+        folderId,
+        nextAction: input.nextAction?.trim().slice(0, 500) ?? '',
+        progress: 0,
+      },
+    });
 
-  return mapProject(row);
+    return mapProject(row);
+  } catch (error) {
+    if (isPrismaErrorCode(error, 'P2003')) throw new PlannerHttpError('FOLDER_NOT_FOUND', 404);
+    throw error;
+  }
 }
 
-export async function updateProject(userId: string, projectId: string, input: Partial<Project>): Promise<Project> {
+export async function updateProject(
+  userId: string,
+  projectId: string,
+  input: Partial<Project>,
+  options?: { folderIdIncluded?: boolean }
+): Promise<Project> {
   const existing = await prisma.project.findFirst({ where: { id: projectId, userId } });
   if (!existing) throw new Error('Project not found');
 
@@ -131,36 +159,63 @@ export async function updateProject(userId: string, projectId: string, input: Pa
       ? existing.goalId
       : await ownedGoalId(userId, input.goalId ?? null);
 
-  const row = await prisma.project.update({
-    where: { id: projectId },
-    data: {
-      title: input.title !== undefined ? input.title.trim().slice(0, 500) : undefined,
-      description: input.description !== undefined ? input.description.trim().slice(0, 5000) : undefined,
-      status:
-        input.status && STATUSES.has(input.status) ? input.status : undefined,
-      priority:
-        input.priority && PRIORITIES.has(input.priority) ? input.priority : undefined,
-      startDate:
-        input.startDate === undefined
-          ? undefined
-          : input.startDate
-            ? new Date(input.startDate)
-            : null,
-      plannedEnd:
-        input.plannedEnd === undefined
-          ? undefined
-          : input.plannedEnd
-            ? new Date(input.plannedEnd)
-            : null,
-      color: input.color === undefined ? undefined : input.color?.slice(0, 32) ?? null,
-      icon: input.icon === undefined ? undefined : input.icon?.slice(0, 64) ?? null,
-      goalId: input.goalId !== undefined ? goalId : undefined,
-      nextAction:
-        input.nextAction !== undefined ? input.nextAction.trim().slice(0, 500) : undefined,
-    },
-  });
+  const folderPatch = readFolderPatch(Boolean(options?.folderIdIncluded), input.folderId);
+  if (folderPatch.type === 'invalid') throw new PlannerHttpError('INVALID_FOLDER', 400);
+  if (folderPatch.type === 'set' && folderPatch.folderId) {
+    await ownedFolderId(userId, folderPatch.folderId);
+  }
 
-  return mapProject(row);
+  const data = {
+    title: input.title !== undefined ? input.title.trim().slice(0, 500) : undefined,
+    description: input.description !== undefined ? input.description.trim().slice(0, 5000) : undefined,
+    status:
+      input.status && STATUSES.has(input.status) ? input.status : undefined,
+    priority:
+      input.priority && PRIORITIES.has(input.priority) ? input.priority : undefined,
+    startDate:
+      input.startDate === undefined
+        ? undefined
+        : input.startDate
+          ? new Date(input.startDate)
+          : null,
+    plannedEnd:
+      input.plannedEnd === undefined
+        ? undefined
+        : input.plannedEnd
+          ? new Date(input.plannedEnd)
+          : null,
+    color: input.color === undefined ? undefined : input.color?.slice(0, 32) ?? null,
+    icon: input.icon === undefined ? undefined : input.icon?.slice(0, 64) ?? null,
+    goalId: input.goalId !== undefined ? goalId : undefined,
+    nextAction:
+      input.nextAction !== undefined ? input.nextAction.trim().slice(0, 500) : undefined,
+    folderId: folderPatch.type === 'set' ? folderPatch.folderId : undefined,
+  };
+
+  try {
+    const row = await prisma.$transaction(async (tx) => {
+      const current = await tx.project.findFirst({ where: { id: projectId, userId }, select: { id: true } });
+      if (!current) throw new Error('Project not found');
+
+      if (folderPatch.type === 'set' && folderPatch.folderId) {
+        const folder = await tx.projectFolder.findFirst({
+          where: { id: folderPatch.folderId, userId },
+          select: { id: true },
+        });
+        if (!folder) throw new PlannerHttpError('FOLDER_NOT_FOUND', 404);
+      }
+
+      return tx.project.update({ where: { id: projectId }, data });
+    });
+
+    return mapProject(row);
+  } catch (error) {
+    if (error instanceof PlannerHttpError || (error instanceof Error && error.message === 'Project not found')) {
+      throw error;
+    }
+    if (isPrismaErrorCode(error, 'P2003')) throw new PlannerHttpError('FOLDER_NOT_FOUND', 404);
+    throw error;
+  }
 }
 
 export async function deleteProject(

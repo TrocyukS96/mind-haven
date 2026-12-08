@@ -20,6 +20,7 @@ import {
   type PlannerOutboxItem,
   type PlannerSyncCursor,
 } from '@/shared/lib/planner/planner-merge';
+import { normalizeStoredProject } from '@/shared/lib/planner/project-folder-rules';
 import { StateCreator } from 'zustand';
 import type { AppStore } from '../store-config';
 
@@ -175,7 +176,8 @@ export const createGoalsSlice: StateCreator<AppStore, [], [], GoalsSlice> = (set
     set({
       goals: data.goals,
       tasks: data.tasks,
-      projects: data.projects ?? [],
+      projects: (data.projects ?? []).map((project) => normalizeStoredProject(project)),
+      projectFolders: data.projectFolders ?? [],
       projectNotes: data.projectNotes ?? {},
       taskColumns: data.taskColumns ?? [],
       goalsKanbanColumnOrder: data.goalsKanbanColumnOrder,

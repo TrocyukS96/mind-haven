@@ -1,5 +1,6 @@
 import type { Goal } from '@/entities/goal/model/types';
-import type { Project, ProjectNote } from '@/entities/project/model/types';
+import type { Project, ProjectFolder, ProjectNote } from '@/entities/project/model/types';
+import { bindProjectsToFolders } from '@/shared/lib/planner/project-folder-rules';
 import type { TaskColumn } from '@/entities/task-column/model/types';
 import { getGoalCategoryFromDeadline } from '@/entities/goal/lib/get-goal-category-from-deadline';
 import type { Task, TaskPriority } from '@/entities/task/model/types';
@@ -33,6 +34,7 @@ export interface PlannerData {
   goals: Goal[];
   tasks: Task[];
   projects: Project[];
+  projectFolders: ProjectFolder[];
   projectNotes: Record<string, ProjectNote[]>;
   taskColumns: TaskColumn[];
   goalsKanbanColumnOrder: string[];
@@ -172,11 +174,14 @@ export function mergePlannerData(
     taskIds.add(task.id);
   }
 
+  const projectFolders = remote.projectFolders ?? [];
+
   return {
     goalsKanbanColumnOrder: remote.goalsKanbanColumnOrder,
     tasksKanbanColumnOrder: remote.tasksKanbanColumnOrder,
     tasks,
-    projects: remote.projects ?? [],
+    projects: bindProjectsToFolders(remote.projects ?? [], projectFolders),
+    projectFolders,
     projectNotes: remote.projectNotes ?? {},
     taskColumns: remote.taskColumns ?? [],
     goals: goals.map((goal) => ({
@@ -193,6 +198,8 @@ export interface PlannerSyncCursor {
   projectIds: string[];
   columnIds: string[];
   noteIds: string[];
+  folderIds: string[];
+  foldersReady: boolean;
 }
 
 export const EMPTY_PLANNER_SYNC_CURSOR: PlannerSyncCursor = {
@@ -202,12 +209,15 @@ export const EMPTY_PLANNER_SYNC_CURSOR: PlannerSyncCursor = {
   projectIds: [],
   columnIds: [],
   noteIds: [],
+  folderIds: [],
+  foldersReady: false,
 };
 
 export interface PlannerCache {
   goals: Goal[];
   tasks: Task[];
   projects: Project[];
+  projectFolders?: ProjectFolder[];
   projectNotes: Record<string, ProjectNote[]>;
   taskColumns: TaskColumn[];
   goalsKanbanColumnOrder: string[];
@@ -229,6 +239,7 @@ export interface PlannerSyncStartedIds {
   projectIds: string[];
   columnIds: string[];
   noteIds: string[];
+  folderIds?: string[];
 }
 
 export interface PreparedPlannerSync {
@@ -237,6 +248,21 @@ export interface PreparedPlannerSync {
   view: PlannerData | null;
   queued: PlannerOutboxItem[];
   blocked: PlannerSyncBlocklist;
+}
+
+function mergeProjectFolders(
+  remoteFolders: ProjectFolder[],
+  localFolders: ProjectFolder[],
+  knownFolderIds: Set<string>,
+  startedFolderIds: Set<string> = new Set()
+): ProjectFolder[] {
+  const currentIds = new Set(localFolders.map((folder) => folder.id));
+  const remoteIds = new Set(remoteFolders.map((folder) => folder.id));
+  const droppedDuringSync = new Set([...startedFolderIds].filter((id) => !currentIds.has(id)));
+  const extras = localFolders.filter(
+    (folder) => folder?.id && !remoteIds.has(folder.id) && !knownFolderIds.has(folder.id)
+  );
+  return [...remoteFolders.filter((folder) => !droppedDuringSync.has(folder.id)), ...extras];
 }
 
 function listNotes(notes: Record<string, ProjectNote[]> | undefined): ProjectNote[] {
@@ -315,6 +341,8 @@ export function preparePlannerSync(
   const knownProjectIds = new Set(source.ready ? source.projectIds : (local.projects ?? []).map((project) => project.id));
   const knownColumnIds = new Set(source.ready ? source.columnIds : (local.taskColumns ?? []).map((column) => column.id));
   const knownNoteIds = new Set(source.ready ? source.noteIds : listNotes(local.projectNotes).map((note) => note.id));
+  const localFolders = local.projectFolders ?? [];
+  const knownFolderIds = new Set(source.foldersReady ? source.folderIds : localFolders.map((folder) => folder.id));
   const nextCursor: PlannerSyncCursor = {
     ready: true,
     goalIds: [...knownGoalIds],
@@ -322,6 +350,8 @@ export function preparePlannerSync(
     projectIds: [...knownProjectIds],
     columnIds: [...knownColumnIds],
     noteIds: [...knownNoteIds],
+    folderIds: [...knownFolderIds],
+    foldersReady: true,
   };
   const trustRemote = remote != null;
   const remoteGoalIds = new Set((remote?.goals ?? []).map((goal) => goal.id));
@@ -430,6 +460,7 @@ export function preparePlannerSync(
         goals: [],
         tasks: [],
         projects: keepUnsynced(remote.projects ?? [], local.projects ?? [], knownProjectIds),
+        projectFolders: mergeProjectFolders(remote.projectFolders ?? [], localFolders, knownFolderIds),
         taskColumns: keepUnsynced(remote.taskColumns ?? [], local.taskColumns ?? [], knownColumnIds),
         projectNotes: groupNotes(
           keepUnsynced(listNotes(remote.projectNotes), listNotes(local.projectNotes), knownNoteIds)
@@ -500,6 +531,16 @@ export function mergePlannerSyncResult(
   const knownProjectIds = new Set(known.ready ? known.projectIds : []);
   const knownColumnIds = new Set(known.ready ? known.columnIds : []);
   const knownNoteIds = new Set(known.ready ? known.noteIds : []);
+  const currentFolders = current.projectFolders ?? [];
+  const knownFolderIds = new Set(
+    known.foldersReady ? known.folderIds : currentFolders.map((folder) => folder.id)
+  );
+  const projectFolders = mergeProjectFolders(
+    remote.projectFolders ?? [],
+    currentFolders,
+    knownFolderIds,
+    new Set(started.folderIds ?? [])
+  );
   const pendingGoalIds = new Set(
     (current.outbox ?? []).filter((item) => item.kind === 'upsert-goal').map((item) => item.entityId)
   );
@@ -558,6 +599,7 @@ export function mergePlannerSyncResult(
             keepLocal(project.id, knownProjectIds)
         ),
       ],
+      projectFolders,
       taskColumns: [
         ...(remote.taskColumns ?? []).filter((column) => !dropColumns.has(column.id)),
         ...(current.taskColumns ?? []).filter(
@@ -599,6 +641,8 @@ export function cursorFromPlanner(remote: PlannerData, visible: PlannerData): Pl
     noteIds: listNotes(remote.projectNotes)
       .map((note) => note.id)
       .filter((id) => visibleNotes.has(id)),
+    folderIds: (visible.projectFolders ?? []).map((folder) => folder.id),
+    foldersReady: true,
   };
 }
 
@@ -644,8 +688,8 @@ export function sanitizeTask(task: Task, validGoalIds?: Set<string>): Task | nul
     goalId = undefined;
   }
 
-  let projectId = task.projectId && SAFE_ID.test(task.projectId) ? task.projectId : undefined;
-  let columnId = task.columnId && SAFE_ID.test(task.columnId) ? task.columnId : undefined;
+  const projectId = task.projectId && SAFE_ID.test(task.projectId) ? task.projectId : undefined;
+  const columnId = task.columnId && SAFE_ID.test(task.columnId) ? task.columnId : undefined;
 
   const estimatedMinutes =
     task.estimatedMinutes !== undefined && Number.isFinite(task.estimatedMinutes)

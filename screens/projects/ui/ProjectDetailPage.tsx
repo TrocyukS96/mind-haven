@@ -13,9 +13,11 @@ import { Button } from '@/shared/ui/button';
 import { Input } from '@/shared/ui/input';
 import { Textarea } from '@/shared/ui/textarea';
 import { format } from 'date-fns';
+import { folderErrorMessage } from '@/features/project/lib/folder-error';
 import { ArrowLeft, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useLocale, useTranslations } from 'next-intl';
 import { useMemo, useState } from 'react';
+import { toast } from 'react-toastify';
 
 type StepFilter = 'all' | 'active' | 'done';
 
@@ -30,6 +32,7 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
   const router = useRouter();
   const hydrated = useStoreHydrated();
   const project = useStore((s) => s.projects.find((p) => p.id === projectId));
+  const projectFolders = useStore((s) => s.projectFolders);
   const tasks = useStore((s) => s.tasks);
   const goals = useStore((s) => s.goals);
   const projectNotes = useStore((s) => s.projectNotes[projectId]) ?? EMPTY_NOTES;
@@ -41,7 +44,6 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
   const updateProject = useStore((s) => s.updateProject);
   const reorderProjectSteps = useStore((s) => s.reorderProjectSteps);
   const deleteProject = useStore((s) => s.deleteProject);
-  const archiveProject = useStore((s) => s.archiveProject);
   const [stepDraft, setStepDraft] = useState('');
   const [commentDraft, setCommentDraft] = useState('');
   const [filter, setFilter] = useState<StepFilter>('all');
@@ -74,6 +76,10 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
   }
 
   const linkedGoal = goals.find((g) => g.id === project.goalId);
+  const folder = projectFolders.find((item) => item.id === project.folderId);
+  const saveStatus = (status: 'active' | 'paused' | 'archived') => {
+    void updateProject(project.id, { status }).catch((error) => toast.error(folderErrorMessage(error, t)));
+  };
   const completed = projectTasks.filter((step) => step.completed).length;
   const formatDate = (value?: string) =>
     value ? format(new Date(value), 'd MMM yyyy', { locale: dateLocale }) : t('notSet');
@@ -88,6 +94,19 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
       </Button>
 
       <header className="space-y-5 rounded-2xl border bg-card/80 p-5 sm:p-6">
+        {folder ? (
+          <p className="flex flex-wrap items-center gap-1 text-sm text-muted-foreground">
+            <Link href="/projects" className="hover:text-foreground">
+              {t('title')}
+            </Link>
+            <span aria-hidden>/</span>
+            <Link href={`/projects?folder=${folder.id}`} className="max-w-full truncate hover:text-foreground">
+              {folder.title}
+            </Link>
+            <span aria-hidden>/</span>
+            <span className="max-w-full truncate text-foreground">{project.title}</span>
+          </p>
+        ) : null}
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 space-y-2">
             <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">{project.title}</h1>
@@ -105,16 +124,16 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
               {tCommon('edit')}
             </Button>
             {project.status === 'active' ? (
-              <Button variant="outline" size="sm" onClick={() => updateProject(project.id, { status: 'paused' })}>
+              <Button variant="outline" size="sm" onClick={() => saveStatus('paused')}>
                 {t('actions.pause')}
               </Button>
             ) : (
-              <Button variant="outline" size="sm" onClick={() => updateProject(project.id, { status: 'active' })}>
+              <Button variant="outline" size="sm" onClick={() => saveStatus('active')}>
                 {t('actions.resume')}
               </Button>
             )}
             {project.status !== 'archived' ? (
-              <Button variant="outline" size="sm" onClick={() => archiveProject(project.id)}>
+              <Button variant="outline" size="sm" onClick={() => saveStatus('archived')}>
                 {t('actions.archive')}
               </Button>
             ) : null}

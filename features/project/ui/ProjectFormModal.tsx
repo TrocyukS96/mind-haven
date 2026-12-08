@@ -21,16 +21,26 @@ import {
   SelectValue,
 } from '@/shared/ui/select';
 import { DatePicker } from '@/shared/ui/date-picker';
+import { folderErrorMessage } from '@/features/project/lib/folder-error';
 import { useRouter } from '@/i18n/routing';
 import { useTranslations } from 'next-intl';
 import { useEffect, useState } from 'react';
+import { toast } from 'react-toastify';
 
 export function ProjectFormModal() {
   const t = useTranslations('projects');
   const tPriorities = useTranslations('priorities');
   const router = useRouter();
-  const { isProjectFormOpen, selectedProject, closeProjectForm, addProject, updateProject, goals } =
-    useStore();
+  const {
+    isProjectFormOpen,
+    selectedProject,
+    projectFormFolderId,
+    closeProjectForm,
+    addProject,
+    updateProject,
+    goals,
+    projectFolders,
+  } = useStore();
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -40,6 +50,12 @@ export function ProjectFormModal() {
   const [nextAction, setNextAction] = useState('');
   const [startDate, setStartDate] = useState('');
   const [plannedEnd, setPlannedEnd] = useState('');
+  const [folderId, setFolderId] = useState('none');
+  const [pending, setPending] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const sortedFolders = [...projectFolders].sort((left, right) =>
+    left.title.localeCompare(right.title, undefined, { sensitivity: 'base' })
+  );
 
   useEffect(() => {
     if (!isProjectFormOpen) return;
@@ -51,12 +67,16 @@ export function ProjectFormModal() {
     setNextAction(selectedProject?.nextAction ?? '');
     setStartDate(selectedProject?.startDate?.split('T')[0] ?? '');
     setPlannedEnd(selectedProject?.plannedEnd?.split('T')[0] ?? '');
-  }, [isProjectFormOpen, selectedProject]);
+    setFolderId(selectedProject ? (selectedProject.folderId ?? 'none') : (projectFormFolderId ?? 'none'));
+    setPending(false);
+    setFormError(null);
+  }, [isProjectFormOpen, selectedProject, projectFormFolderId]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
+    if (pending || !title.trim()) return;
 
+    const nextFolderId = folderId === 'none' ? null : folderId;
     const payload = {
       title: title.trim(),
       description: description.trim(),
@@ -66,19 +86,32 @@ export function ProjectFormModal() {
       nextAction: nextAction.trim(),
       startDate: startDate || undefined,
       plannedEnd: plannedEnd || undefined,
+      ...(selectedProject && (selectedProject.folderId ?? null) === nextFolderId
+        ? {}
+        : { folderId: nextFolderId }),
     };
 
-    if (selectedProject) {
-      updateProject(selectedProject.id, payload);
-    } else {
-      const id = addProject(payload);
-      router.push(`/projects/${id}`);
+    setPending(true);
+    setFormError(null);
+    try {
+      if (selectedProject) {
+        await updateProject(selectedProject.id, payload);
+      } else {
+        const id = await addProject({ ...payload, folderId: nextFolderId });
+        router.push(`/projects/${id}`);
+      }
+      closeProjectForm();
+    } catch (error) {
+      const message = folderErrorMessage(error, t);
+      setFormError(message);
+      toast.error(message);
+    } finally {
+      setPending(false);
     }
-    closeProjectForm();
   };
 
   return (
-    <Dialog open={isProjectFormOpen} onOpenChange={(open) => !open && closeProjectForm()}>
+    <Dialog open={isProjectFormOpen} onOpenChange={(open) => !pending && !open && closeProjectForm()}>
       {isProjectFormOpen ? (
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
@@ -155,6 +188,23 @@ export function ProjectFormModal() {
               </Select>
             </div>
             <div>
+              <Label>{t('fields.folder')}</Label>
+              <Select value={folderId} onValueChange={setFolderId}>
+                <SelectTrigger className="mt-2">
+                  <SelectValue placeholder={t('fields.noFolder')} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">{t('fields.noFolder')}</SelectItem>
+                  {sortedFolders.map((folder) => (
+                    <SelectItem key={folder.id} value={folder.id}>
+                      {folder.title}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            {formError ? <p className="text-sm text-destructive">{formError}</p> : null}
+            <div>
               <Label>{t('nextAction')}</Label>
               <Input
                 value={nextAction}
@@ -172,7 +222,7 @@ export function ProjectFormModal() {
                 <DatePicker id="project-end" value={plannedEnd} onChange={setPlannedEnd} className="mt-2" />
               </div>
             </div>
-            <Button type="submit" className="w-full">
+            <Button type="submit" className="w-full" loading={pending}>
               {selectedProject ? t('save') : t('create')}
             </Button>
           </form>

@@ -16,6 +16,7 @@ import type { FinanceAccount, FinanceBooks, FinanceCapitalGoal, FinanceAccountPu
 import { createEnergySlice, EnergySlice } from './slices/energy-slice';
 import { createActivitySlice, ActivitySlice } from './slices/activity-slice';
 import { createProjectsSlice, ProjectsSlice } from './slices/projects-slice';
+import { normalizeStoredFolders, normalizeStoredProject } from '@/shared/lib/planner/project-folder-rules';
 export type AppStore = HabitsSlice & GoalsSlice & JournalSlice & TablesSlice & AppSlice & TasksSlice & PointsSlice & FinanceSlice & EnergySlice & ActivitySlice & ProjectsSlice;
 
 export const useStore = create<AppStore>()(
@@ -36,7 +37,7 @@ export const useStore = create<AppStore>()(
       }),
       {
         name: 'mindhaven-storage',
-        version: 1,
+        version: 2,
         migrate: (persistedState) => {
           const state = normalizePersistedFinanceState(
             (persistedState ?? {}) as Record<string, unknown>
@@ -54,6 +55,14 @@ export const useStore = create<AppStore>()(
             purposeChanges: state.financePurposeChanges ?? [],
             goals: state.financeCapitalGoals ?? [],
           });
+          const projects = Array.isArray(state.projects)
+            ? state.projects.map((project) =>
+                project && typeof project === 'object'
+                  ? normalizeStoredProject(project as { folderId?: unknown })
+                  : project
+              )
+            : [];
+
           return {
             ...state,
             financeAccounts: books.accounts,
@@ -61,6 +70,8 @@ export const useStore = create<AppStore>()(
             financeTransfers: books.transfers,
             financePurposeChanges: books.purposeChanges,
             financeCapitalGoals: books.goals,
+            projects,
+            projectFolders: normalizeStoredFolders(state.projectFolders),
           };
         },
         partialize: (state) => {

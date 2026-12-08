@@ -37,6 +37,7 @@ model User {
   sessions       Session[]
   goals          Goal[]
   projects       Project[]
+  projectFolders ProjectFolder[]
   projectNotes   ProjectNote[]
   taskColumns        TaskColumn[]
   tasks              Task[]
@@ -192,6 +193,20 @@ model Goal {
   @@index([userId])
 }
 
+model ProjectFolder {
+  id        String    @id @default(cuid())
+  userId    String
+  title     String
+  titleKey  String
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projects  Project[]
+
+  @@unique([userId, titleKey])
+  @@index([userId])
+}
+
 model Project {
   id          String    @id @default(cuid())
   userId      String
@@ -204,17 +219,20 @@ model Project {
   color       String?
   icon        String?
   goalId      String?
+  folderId    String?
   nextAction  String    @default("")
   progress    Int       @default(0)
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  goal        Goal?     @relation(fields: [goalId], references: [id], onDelete: SetNull)
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  goal        Goal?        @relation(fields: [goalId], references: [id], onDelete: SetNull)
+  folder      ProjectFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
   tasks       Task[]
   notes       ProjectNote[]
 
   @@index([userId])
   @@index([goalId])
+  @@index([userId, folderId])
 }
 
 model ProjectNote {

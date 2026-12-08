@@ -11,6 +11,11 @@ import {
   mergePlannerSyncResult,
   preparePlannerSync,
 } from '@/shared/lib/planner/planner-merge';
+import {
+  detachForeignProjectFolders,
+  normalizeFolderId,
+  preserveChangedFolderMembership,
+} from '@/shared/lib/planner/project-folder-rules';
 import { useStoreHydrated } from '@/shared/hooks/use-store-hydrated';
 import { useStore } from '@/shared/store/store-config';
 
@@ -30,23 +35,41 @@ export function usePlannerSync({ initialPlanner = null }: UsePlannerSyncOptions 
     if (syncedFor.current === userId) return;
 
     const state = useStore.getState();
+    const isolated = detachForeignProjectFolders({
+      ownerId: state.projectFolderOwnerId,
+      userId,
+      folders: state.projectFolders ?? [],
+      projects: state.projects ?? [],
+    });
+    if (isolated.changed) {
+      useStore.setState({
+        projectFolders: isolated.folders,
+        projects: isolated.projects,
+        projectFolderOwnerId: isolated.ownerId,
+      });
+    } else if (state.projectFolderOwnerId !== userId) {
+      useStore.setState({ projectFolderOwnerId: userId });
+    }
+
+    const currentState = useStore.getState();
     const prepared = preparePlannerSync(
       initialPlanner,
       {
-        goals: state.goals ?? [],
-        tasks: state.tasks ?? [],
-        projects: state.projects ?? [],
-        projectNotes: state.projectNotes ?? {},
-        taskColumns: state.taskColumns ?? [],
-        goalsKanbanColumnOrder: state.goalsKanbanColumnOrder ?? [],
-        tasksKanbanColumnOrder: state.tasksKanbanColumnOrder ?? [],
-        outbox: state.plannerOutbox ?? [],
+        goals: currentState.goals ?? [],
+        tasks: currentState.tasks ?? [],
+        projects: currentState.projects ?? [],
+        projectFolders: currentState.projectFolders ?? [],
+        projectNotes: currentState.projectNotes ?? {},
+        taskColumns: currentState.taskColumns ?? [],
+        goalsKanbanColumnOrder: currentState.goalsKanbanColumnOrder ?? [],
+        tasksKanbanColumnOrder: currentState.tasksKanbanColumnOrder ?? [],
+        outbox: currentState.plannerOutbox ?? [],
       },
       { ...EMPTY_PLANNER_SYNC_CURSOR, ...state.plannerSyncCursor }
     );
 
-    if (!state.plannerSyncCursor?.ready) {
-      state.setPlannerSyncCursor(prepared.cursor);
+    if (!currentState.plannerSyncCursor?.ready) {
+      currentState.setPlannerSyncCursor(prepared.cursor);
     }
 
     if (prepared.queued.length > 0) {
@@ -59,16 +82,21 @@ export function usePlannerSync({ initialPlanner = null }: UsePlannerSyncOptions 
     const started = {
       goalIds: (state.goals ?? []).map((goal) => goal.id),
       taskIds: collectPlannerTasks(state).map((task) => task.id),
-      projectIds: (state.projects ?? []).map((project) => project.id),
-      columnIds: (state.taskColumns ?? []).map((column) => column.id),
-      noteIds: Object.values(state.projectNotes ?? {})
+      projectIds: (currentState.projects ?? []).map((project) => project.id),
+      columnIds: (currentState.taskColumns ?? []).map((column) => column.id),
+      noteIds: Object.values(currentState.projectNotes ?? {})
         .flat()
         .map((note) => note.id),
+      folderIds: (currentState.projectFolders ?? []).map((folder) => folder.id),
     };
 
     if (prepared.view) {
       useStore.getState().hydratePlanner(prepared.view);
     }
+
+    const membershipAtStart = new Map(
+      (useStore.getState().projects ?? []).map((project) => [project.id, normalizeFolderId(project.folderId)])
+    );
 
     let cancelled = false;
 
@@ -83,6 +111,7 @@ export function usePlannerSync({ initialPlanner = null }: UsePlannerSyncOptions 
             goals: current.goals ?? [],
             tasks: current.tasks ?? [],
             projects: current.projects ?? [],
+            projectFolders: current.projectFolders ?? [],
             projectNotes: current.projectNotes ?? {},
             taskColumns: current.taskColumns ?? [],
             goalsKanbanColumnOrder: current.goalsKanbanColumnOrder ?? [],
@@ -93,7 +122,14 @@ export function usePlannerSync({ initialPlanner = null }: UsePlannerSyncOptions 
           prepared.blocked,
           prepared.cursor
         );
-        current.hydratePlanner(merged);
+        current.hydratePlanner({
+          ...merged,
+          projects: preserveChangedFolderMembership(
+            merged.projects ?? [],
+            current.projects ?? [],
+            membershipAtStart
+          ),
+        });
         current.setPlannerSyncCursor(cursorFromPlanner(planner, merged));
         current.clearPlannerOutbox(maxSeq);
       })

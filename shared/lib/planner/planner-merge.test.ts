@@ -45,6 +45,7 @@ function cache(extra: Partial<PlannerCache> = {}): PlannerCache {
     goals: [],
     tasks: [],
     projects: [],
+    projectFolders: [],
     projectNotes: {},
     taskColumns: [],
     goalsKanbanColumnOrder: [],
@@ -59,6 +60,7 @@ function planner(extra: Partial<PlannerData> = {}): PlannerData {
     goals: [],
     tasks: [],
     projects: [],
+    projectFolders: [],
     projectNotes: {},
     taskColumns: [],
     goalsKanbanColumnOrder: [],
@@ -230,6 +232,7 @@ describe('preparePlannerSync', () => {
             priority: 'medium',
             nextAction: '',
             progress: 0,
+            folderId: null,
             createdAt: '2026-11-01T00:00:00.000Z',
             updatedAt: '2026-11-01T00:00:00.000Z',
           },
@@ -292,6 +295,66 @@ describe('mergePlannerSyncResult', () => {
   });
 });
 
+describe('project folder sync', () => {
+  it('replaces another user folders with the server list and drops stale membership', () => {
+    const merged = mergePlannerSyncResult(
+      planner({
+        projectFolders: [{ id: 'folder-b', title: 'Brim', createdAt: '', updatedAt: '' }],
+        projects: [
+          {
+            id: 'project-b',
+            title: 'Billing',
+            description: '',
+            status: 'active',
+            priority: 'medium',
+            folderId: 'folder-b',
+            nextAction: '',
+            progress: 10,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          },
+        ],
+      }),
+      cache({
+        projectFolders: [{ id: 'folder-a', title: 'PacificVido', createdAt: '', updatedAt: '' }],
+        projects: [
+          {
+            id: 'project-a',
+            title: 'Old',
+            description: '',
+            status: 'active',
+            priority: 'medium',
+            folderId: 'folder-a',
+            nextAction: '',
+            progress: 0,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          },
+        ],
+      }),
+      { goalIds: [], taskIds: [], projectIds: ['project-a'], columnIds: [], noteIds: [], folderIds: ['folder-a'] },
+      { goalIds: [], taskIds: [], projectIds: [], columnIds: [], noteIds: [] },
+      { ...EMPTY_PLANNER_SYNC_CURSOR, ready: true, foldersReady: true, folderIds: ['folder-a'], projectIds: ['project-a'] }
+    );
+
+    expect(merged.projectFolders.map((folder) => folder.id)).toEqual(['folder-b']);
+    expect(merged.projects.map((item) => [item.id, item.folderId])).toEqual([['project-b', 'folder-b']]);
+  });
+
+  it('keeps a folder created while the sync request was in flight', () => {
+    const created = { id: 'folder-new', title: 'New', createdAt: '', updatedAt: '' };
+    const merged = mergePlannerSyncResult(
+      planner({ projectFolders: [] }),
+      cache({ projectFolders: [created] }),
+      { goalIds: [], taskIds: [], projectIds: [], columnIds: [], noteIds: [], folderIds: [] },
+      { goalIds: [], taskIds: [], projectIds: [], columnIds: [], noteIds: [] },
+      { ...EMPTY_PLANNER_SYNC_CURSOR, ready: true, foldersReady: true, folderIds: [] }
+    );
+
+    expect(merged.projectFolders).toEqual([created]);
+  });
+});
+
 describe('mergePlannerData', () => {
   it('keeps items created while the sync request was in flight', () => {
     const merged = mergePlannerData(
@@ -299,6 +362,7 @@ describe('mergePlannerData', () => {
         goals: [goal('goal-1')],
         tasks: [],
         projects: [],
+        projectFolders: [],
         projectNotes: {},
         taskColumns: [],
         goalsKanbanColumnOrder: [],
